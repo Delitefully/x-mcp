@@ -66,6 +66,11 @@ const CFG_DIR = path.join(
 );
 const TOKEN_FILE = path.join(CFG_DIR, 'token.json');
 const TOOLS_CACHE = path.join(CFG_DIR, 'tools-cache.json');
+// Held by the one x-mcp process refreshing the token (see withTokenLock).
+const LOCK_FILE = `${TOKEN_FILE}.lock`;
+const LOCK_STALE_MS = 30_000;
+// A token request gives up long before its lock could be taken as stale.
+const TOKEN_TIMEOUT_MS = 15_000;
 
 /** Seconds from an env var, or the default when unset/invalid. */
 function envSeconds(name, dflt) {
@@ -143,6 +148,7 @@ async function postTokenForm(params) {
       accept: 'application/json',
     },
     body: new URLSearchParams(params).toString(),
+    signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
   });
   const text = await res.text();
   let json;
@@ -160,7 +166,71 @@ async function postTokenForm(params) {
   return json;
 }
 
-/** Valid access token, refreshing when close to expiry. Single-flight. */
+const isFresh = (tok) => !!(tok?.access_token && tok.expires_at && Date.now() < tok.expires_at - 60_000);
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+/**
+ * Run fn holding an exclusive lock shared by every x-mcp process on this
+ * machine. Each MCP client session starts its own x-mcp, and X rotates
+ * refresh tokens: two processes refreshing with the same one means the second
+ * presents a spent token, gets 400 invalid_request, and can get the whole
+ * token family revoked. A lock whose holder died, or that is older than
+ * LOCK_STALE_MS, is broken (token requests time out well before that).
+ */
+async function withTokenLock(fn) {
+  fs.mkdirSync(CFG_DIR, { recursive: true, mode: 0o700 });
+  const mine = JSON.stringify({ pid: process.pid, at: Date.now(), nonce: crypto.randomUUID() });
+  for (;;) {
+    try {
+      fs.writeFileSync(LOCK_FILE, mine, { flag: 'wx', mode: 0o600 });
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+    let raw = null;
+    let age = 0;
+    try {
+      raw = fs.readFileSync(LOCK_FILE, 'utf8');
+      age = Date.now() - fs.statSync(LOCK_FILE).mtimeMs;
+    } catch {
+      continue; // released between our tries
+    }
+    let holder = null;
+    try { holder = JSON.parse(raw); } catch {}
+    // An unparsable lock is one being written right now, unless it is old.
+    const stale = age > LOCK_STALE_MS || (holder && !pidAlive(holder.pid));
+    if (stale) {
+      log('breaking stale refresh lock');
+      try {
+        if (fs.readFileSync(LOCK_FILE, 'utf8') === raw) fs.unlinkSync(LOCK_FILE);
+      } catch {}
+      continue;
+    }
+    await sleep(50);
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      if (fs.readFileSync(LOCK_FILE, 'utf8') === mine) fs.unlinkSync(LOCK_FILE);
+    } catch {}
+  }
+}
+
+/**
+ * Valid access token, refreshing when close to expiry, or when `force` (the
+ * remote rejected the one we sent). Single-flight within this process, and
+ * serialized across processes by withTokenLock.
+ */
 async function accessToken({ force = false } = {}) {
   const tok = loadToken();
   if (!tok?.access_token) {
@@ -168,41 +238,63 @@ async function accessToken({ force = false } = {}) {
       `not signed in — run: node ${path.basename(process.argv[1] || 'x-mcp.mjs')} auth`,
     );
   }
-  const fresh = tok.expires_at && Date.now() < tok.expires_at - 60_000;
-  if (fresh && !force) return tok.access_token;
+  if (isFresh(tok) && !force) return tok.access_token;
 
   if (!tok.refresh_token) {
     throw new AuthRequired('access token expired and no refresh token — run `auth` again');
   }
 
   if (!refreshInFlight) {
-    refreshInFlight = (async () => {
-      log('refreshing access token');
-      const json = await postTokenForm({
-        grant_type: 'refresh_token',
-        refresh_token: tok.refresh_token,
-        client_id: tok.client_id || CLIENT_ID,
-      }).catch((e) => {
-        // X rejected the refresh token (revoked, rotated elsewhere, expired):
-        // that is signed out, not a transient failure.
-        if (e.status >= 400 && e.status < 500) {
-          throw new AuthRequired(`refresh rejected (${e.message}) — run \`auth\` again`);
-        }
-        throw e;
-      });
-      const next = {
-        ...tok,
-        ...json,
-        // X rotates refresh tokens; keep whichever we were handed.
-        refresh_token: json.refresh_token || tok.refresh_token,
-        expires_at: json.expires_in ? Date.now() + json.expires_in * 1000 : tok.expires_at,
-        obtained_at: new Date().toISOString(),
-      };
-      saveToken(next);
-      return next.access_token;
-    })().finally(() => { refreshInFlight = null; });
+    refreshInFlight = withTokenLock(() => refreshLocked(tok))
+      .finally(() => { refreshInFlight = null; });
   }
   return refreshInFlight;
+}
+
+/** Under the token lock: adopt a token written since `seen` was read, else refresh. */
+async function refreshLocked(seen) {
+  const cur = loadToken();
+  // Another process refreshed (or someone signed in) while we waited.
+  if (cur?.access_token && cur.access_token !== seen.access_token && isFresh(cur)) {
+    log('using the token another process refreshed');
+    return cur.access_token;
+  }
+  if (!cur?.refresh_token) {
+    throw new AuthRequired('access token expired and no refresh token — run `auth` again');
+  }
+
+  log('refreshing access token');
+  let json;
+  try {
+    json = await postTokenForm({
+      grant_type: 'refresh_token',
+      refresh_token: cur.refresh_token,
+      client_id: cur.client_id || CLIENT_ID,
+    });
+  } catch (e) {
+    // An x-mcp that predates the lock may have rotated the token meanwhile.
+    const again = loadToken();
+    if (again?.refresh_token && again.refresh_token !== cur.refresh_token && isFresh(again)) {
+      log('refresh lost to a process outside the lock; using its token');
+      return again.access_token;
+    }
+    // X rejected the refresh token (revoked, rotated elsewhere, expired):
+    // that is signed out, not a transient failure.
+    if (e.status >= 400 && e.status < 500) {
+      throw new AuthRequired(`refresh rejected (${e.message}) — run \`auth\` again`);
+    }
+    throw e;
+  }
+  const next = {
+    ...cur,
+    ...json,
+    // X rotates refresh tokens; keep whichever we were handed.
+    refresh_token: json.refresh_token || cur.refresh_token,
+    expires_at: json.expires_in ? Date.now() + json.expires_in * 1000 : cur.expires_at,
+    obtained_at: new Date().toISOString(),
+  };
+  saveToken(next);
+  return next.access_token;
 }
 
 // ---------------------------------------------------------------------------

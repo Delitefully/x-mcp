@@ -26,7 +26,7 @@ claude mcp add x -- node /path/to/x-mcp.mjs serve   # Claude Code
 
 For HTTP-only clients, run `node x-mcp.mjs http --port 8790` and use `http://127.0.0.1:8790/mcp`.
 
-The first tool call opens the X sign-in in your browser and saves the token to `~/.config/x-mcp/token.json`. Tokens refresh on their own. To sign in ahead of time or request read-only scopes, run `x-mcp auth [--readonly]`.
+The first tool call opens the X sign-in in your browser and saves the token to `~/.config/x-mcp/token.json`. Tokens refresh on their own; X rotates the refresh token on every refresh, so every x-mcp process on the machine takes `token.json.lock` before refreshing and uses a token another process already refreshed. To sign in ahead of time or request read-only scopes, run `x-mcp auth [--readonly]`.
 
 ## CLI
 
