@@ -7,6 +7,11 @@
  *   - Mcp-Session-Id issued on initialize, required afterwards
  *   - text/event-stream responses for requests
  *   - refresh_token grant that rotates the refresh token
+ *   - optional, set through POST /__config:
+ *       holdRefreshUntil / holdMaxMs  hold each refresh until that many are
+ *         waiting (or holdMaxMs passes), so two clients race deterministically
+ *       revokeOnReuse  a spent refresh token revokes the whole token family,
+ *         as OAuth servers with reuse detection do
  *
  * Usage: node test/fake-x-mcp.mjs [--port 9911]
  */
@@ -22,7 +27,23 @@ const state = {
   refreshes: 0,
   authorizes: 0,
   calls: [],
+  spent: new Set(), // refresh tokens already exchanged
+  reused: 0, // refresh requests that presented a spent token
+  cfg: { holdRefreshUntil: 0, holdMaxMs: 0, revokeOnReuse: false },
 };
+
+// Refresh requests parked at the barrier; each entry releases one request.
+const waiting = [];
+function holdRefresh() {
+  const { holdRefreshUntil, holdMaxMs } = state.cfg;
+  if (!holdRefreshUntil) return Promise.resolve();
+  return new Promise((resolve) => {
+    waiting.push(resolve);
+    const release = () => { while (waiting.length) waiting.shift()(); };
+    if (waiting.length >= holdRefreshUntil) release();
+    else setTimeout(release, holdMaxMs);
+  });
+}
 
 const sse = (res, id, payload, extraHeaders = {}) => {
   res.writeHead(200, {
@@ -45,8 +66,13 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' })
       .end(JSON.stringify({
         access: state.access, refresh: state.refresh, refreshes: state.refreshes,
-        authorizes: state.authorizes, calls: state.calls,
+        authorizes: state.authorizes, calls: state.calls, reused: state.reused,
       }));
+    return;
+  }
+  if (url.pathname === '/__config') {
+    Object.assign(state.cfg, JSON.parse(body || '{}'));
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(state.cfg));
     return;
   }
 
@@ -65,11 +91,23 @@ const server = http.createServer(async (req, res) => {
     const form = new URLSearchParams(body);
     const grant = form.get('grant_type');
     if (grant === 'refresh_token') {
-      if (form.get('refresh_token') !== state.refresh) {
+      await holdRefresh();
+      const presented = form.get('refresh_token');
+      if (state.spent.has(presented)) {
+        state.reused += 1;
+        if (state.cfg.revokeOnReuse) {
+          state.spent.add(state.refresh);
+          state.access = `revoked-${state.reused}`;
+          state.refresh = `revoked-${state.reused}`;
+          state.spent.add(state.refresh);
+        }
+      }
+      if (presented !== state.refresh) {
         res.writeHead(400, { 'content-type': 'application/json' })
           .end(JSON.stringify({ error: 'invalid_request', error_description: 'Value passed for the token was invalid.' }));
         return;
       }
+      state.spent.add(presented);
       state.refreshes += 1;
       state.access = `access-${state.refreshes + 1}`;
       state.refresh = `refresh-${state.refreshes + 1}`; // rotation

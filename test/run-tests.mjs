@@ -16,8 +16,19 @@ import assert from 'node:assert';
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const ROOT = path.dirname(HERE);
-const FAKE_PORT = 9911;
-const CALLBACK_PORT = 9913;
+/** A port nothing listens on right now (fixed ports collide with stale test servers). */
+const freePort = () =>
+  new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+const FAKE_PORT = await freePort();
+const CALLBACK_PORT = await freePort();
+const HTTP_PORT = await freePort();
 
 const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'xmcptest-'));
 const env = {
@@ -65,6 +76,8 @@ const browserLog = () => path.join(cfg, `browser-${++browserLogs}.log`);
 const launches = (file) =>
   fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length : 0;
 const fakeState = async () => (await fetch(`http://127.0.0.1:${FAKE_PORT}/__state`)).json();
+const fakeConfig = async (cfgPatch) =>
+  (await fetch(`http://127.0.0.1:${FAKE_PORT}/__config`, { method: 'POST', body: JSON.stringify(cfgPatch) })).json();
 
 async function waitForPort(port, tries = 60) {
   for (let i = 0; i < tries; i++) {
@@ -247,7 +260,7 @@ async function main() {
     check('exactly one browser launch', () => assert.equal(launches(log), 1));
     check('exactly one authorize hit', () => assert.equal(after.authorizes - before.authorizes, 1));
     check('sign-in URL printed to stderr', () =>
-      assert.match(r4a.stderr, /http:\/\/127\.0\.0\.1:9911\/i\/oauth2\/authorize\?\S*code_challenge=/));
+      assert.match(r4a.stderr, new RegExp(`http://127\\.0\\.0\\.1:${FAKE_PORT}/i/oauth2/authorize\\?\\S*code_challenge=`)));
     check('login reused the stored scope', () =>
       assert.match(r4a.stderr, /scope=users\.read\+bookmark\.read\+offline\.access&/));
     check('stdout carried JSON-RPC only', () => assert.deepEqual(r4a.nonJson, []));
@@ -351,12 +364,12 @@ async function main() {
       expires_at: Date.now() + 3600_000,
       client_id: 'test-client',
     }));
-    const httpChild = spawn(process.execPath, [path.join(ROOT, 'x-mcp.mjs'), 'http', '--port', '9912'], {
+    const httpChild = spawn(process.execPath, [path.join(ROOT, 'x-mcp.mjs'), 'http', '--port', String(HTTP_PORT)], {
       env, stdio: ['ignore', 'ignore', 'pipe'],
     });
-    await waitForPort(9912);
+    await waitForPort(HTTP_PORT);
     const post = (body, sid) =>
-      fetch('http://127.0.0.1:9912/mcp', {
+      fetch(`http://127.0.0.1:${HTTP_PORT}/mcp`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...(sid ? { 'mcp-session-id': sid } : {}) },
         body: JSON.stringify(body),
@@ -380,7 +393,56 @@ async function main() {
 
     httpChild.kill();
 
-    // ---- 6. nothing secret on stderr --------------------------------------
+    // ---- 6. two processes, one expired token: refresh must not race -------
+    // Every Claude session starts its own `x-mcp serve`. X rotates refresh
+    // tokens, so if two processes refresh with the same one, the second
+    // presents a spent token: X answers 400 invalid_request, and a server with
+    // reuse detection revokes the whole family, signing everyone out.
+    console.log('\ncross-process refresh race');
+    let live6 = await fakeState();
+    await fakeConfig({ holdRefreshUntil: 2, holdMaxMs: 1500, revokeOnReuse: true });
+    const expiredLive = () => fs.writeFileSync(tokenFile, JSON.stringify({
+      access_token: live6.access,
+      refresh_token: live6.refresh,
+      expires_at: Date.now() - 1000,
+      client_id: 'test-client',
+      scope: 'users.read bookmark.read offline.access',
+    }));
+    expiredLive();
+    const raceOpts = { extraEnv: { X_MCP_AUTO_LOGIN: '0' } };
+    const [ra, rb] = await Promise.all([
+      driveProxy([{ jsonrpc: '2.0', id: 70, method: 'tools/list' }], raceOpts),
+      driveProxy([{ jsonrpc: '2.0', id: 71, method: 'tools/list' }], raceOpts),
+    ]);
+    let after6 = await fakeState();
+    check('race: no refresh token presented twice', () => assert.equal(after6.reused - live6.reused, 0));
+    check('race: one refresh at the endpoint for both processes', () =>
+      assert.equal(after6.refreshes - live6.refreshes, 1));
+    check('race: both processes answered', () => {
+      assert.equal(ra.responses.get(70).result?.tools?.length, 2, JSON.stringify(ra.responses.get(70).error));
+      assert.equal(rb.responses.get(71).result?.tools?.length, 2, JSON.stringify(rb.responses.get(71).error));
+    });
+    const tok6 = JSON.parse(fs.readFileSync(tokenFile, 'utf8'));
+    check('race: token file holds the live pair', () => {
+      assert.equal(tok6.access_token, after6.access);
+      assert.equal(tok6.refresh_token, after6.refresh);
+    });
+
+    // ---- 6a. a lock left by a dead process does not block the refresh ----
+    console.log('\nstale refresh lock');
+    await fakeConfig({ holdRefreshUntil: 0, revokeOnReuse: false });
+    live6 = await fakeState();
+    expiredLive();
+    const lockFile = `${tokenFile}.lock`;
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: 2 ** 22 + 12345, at: Date.now() }));
+    const t6 = Date.now();
+    const r6a = await driveProxy([{ jsonrpc: '2.0', id: 72, method: 'tools/list' }], raceOpts);
+    const ms6 = Date.now() - t6;
+    check('stale lock: refresh still succeeds', () => assert.equal(r6a.responses.get(72).result?.tools?.length, 2));
+    check('stale lock: recovered without waiting it out', () => assert.ok(ms6 < 5000, `took ${ms6} ms`));
+    check('stale lock: lock file removed after refresh', () => assert.equal(fs.existsSync(lockFile), false));
+
+    // ---- 7. nothing secret on stderr --------------------------------------
     console.log('\nno tokens logged');
     const stderrAll = allProxyStderr.join('\n');
     check('proxy stderr never contains a token', () => {
