@@ -11,7 +11,8 @@
     "serve": "node x-mcp.mjs serve",
     "http": "node x-mcp.mjs http",
     "tools": "node x-mcp.mjs tools",
-    "status": "node x-mcp.mjs status"
+    "status": "node x-mcp.mjs status",
+    "test": "node test/run-tests.mjs"
   },
   "license": "MIT"
 }

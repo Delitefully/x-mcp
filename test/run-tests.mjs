@@ -150,6 +150,20 @@ function driveProxy(messages, { timeoutMs = 15000, extraEnv = {}, args = [], onR
   });
 }
 
+/** A `serve` the test kills itself, like a client that stops waiting. */
+function startProxy(extraEnv = {}) {
+  const child = spawn(process.execPath, [path.join(ROOT, 'x-mcp.mjs'), 'serve'], {
+    env: { ...env, ...extraEnv },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let err = '';
+  child.stderr.on('data', (d) => { err += d.toString(); });
+  child.on('exit', () => allProxyStderr.push(err));
+  child.stdout.resume();
+  child.stdin.on('error', () => {});
+  return { child, send: (m) => child.stdin.write(JSON.stringify(m) + '\n') };
+}
+
 async function main() {
   const fake = spawn(process.execPath, [path.join(HERE, 'fake-x-mcp.mjs'), '--port', String(FAKE_PORT)], {
     stdio: ['ignore', 'ignore', 'inherit'],
@@ -354,6 +368,56 @@ async function main() {
     check('timeout path: stdout carried JSON-RPC only', () => assert.deepEqual(r4d.nonJson, []));
     const portStillOpen = await isPortOpen(CALLBACK_PORT);
     check('callback port released after timeout', () => assert.equal(portStillOpen, false));
+
+    // ---- 4e. sessions that give up mid-sign-in: one tab, and it completes --
+    // What the logs showed, Dec 2026: every Claude session runs its own
+    // `x-mcp serve`. A session that finds the token dead opens a sign-in and
+    // blocks its MCP handshake on it, Claude Code gives up after 30 s and
+    // kills the server, and the tab's callback listener dies with it. The next
+    // session opens another tab; the human's click on the first one lands on
+    // the second listener with the wrong state, which aborts that sign-in too.
+    // Nothing is saved, and the next session opens yet another tab.
+    console.log('\nsessions that give up mid-sign-in');
+    fs.rmSync(`${tokenFile}.signin-result`, { force: true });
+    fs.writeFileSync(tokenFile, JSON.stringify({
+      access_token: 'stale-e',
+      refresh_token: 'bogus-e',
+      expires_at: Date.now() - 1000,
+      client_id: 'test-client',
+      scope: 'users.read bookmark.read offline.access',
+    }));
+    log = browserLog();
+    const giveUpEnv = { FAKE_BROWSER_LOG: log, FAKE_BROWSER_DELAY_MS: '2500', X_MCP_SIGNIN_WAIT: '1' };
+    const initMsg = (id) => ({ jsonrpc: '2.0', id, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'cc', version: '0' } } });
+    // Session A: the client stops waiting after 1.2 s and kills the server.
+    const sessA = startProxy({ ...giveUpEnv });
+    sessA.send(initMsg(80));
+    await sleep(1200);
+    sessA.child.kill('SIGKILL');
+    // Session B starts while the human is still on A's tab.
+    const sessB = startProxy({ ...giveUpEnv });
+    sessB.send(initMsg(81));
+    await sleep(800);
+    // A stale tab from an earlier sign-in calls back with a state nobody issued.
+    await fetch(`http://127.0.0.1:${CALLBACK_PORT}/callback?code=old-code&state=stale-state`).catch(() => {});
+    // The human clicks Authorize on A's tab at ~2.5 s; give it time to land.
+    for (let i = 0; i < 60 && JSON.parse(fs.readFileSync(tokenFile, 'utf8')).refresh_token === 'bogus-e'; i++) await sleep(100);
+    await sleep(300);
+    sessB.child.kill('SIGKILL');
+    const tok4e = JSON.parse(fs.readFileSync(tokenFile, 'utf8'));
+    const live4e = await fakeState();
+    check('give-up: one browser tab for both sessions', () => assert.equal(launches(log), 1));
+    check('give-up: the sign-in completed after its session was killed', () =>
+      assert.equal(tok4e.refresh_token, live4e.refresh));
+    // Session C, started after the human signed in, just works.
+    const logC = browserLog();
+    const r4e = await driveProxy([initMsg(82)], { extraEnv: { FAKE_BROWSER_LOG: logC } });
+    check('give-up: next session connects without a sign-in', () => {
+      assert.equal(r4e.responses.get(82).result?.serverInfo?.name, 'fake-x-mcp');
+      assert.equal(launches(logC), 0);
+    });
+    const port4e = await isPortOpen(CALLBACK_PORT);
+    check('give-up: callback port released', () => assert.equal(port4e, false));
 
     // ---- 5. HTTP transport -----------------------------------------------
     console.log('\nHTTP transport');
