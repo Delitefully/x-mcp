@@ -28,6 +28,10 @@ For HTTP-only clients, run `node x-mcp.mjs http --port 8790` and use `http://127
 
 The first tool call opens the X sign-in in your browser and saves the token to `~/.config/x-mcp/token.json`. Tokens refresh on their own; X rotates the refresh token on every refresh, so every x-mcp process on the machine takes `token.json.lock` before refreshing and uses a token another process already refreshed. To sign in ahead of time or request read-only scopes, run `x-mcp auth [--readonly]`.
 
+Every MCP client session starts its own `x-mcp serve`, but they share one sign-in: when the token is dead, the first one starts a detached sign-in process that owns the callback port and the browser tab, and the rest wait for its token instead of opening their own. A request waits up to 20 s for you to authorize, under Claude Code's 30 s connect timeout; after that it fails, the sign-in stays open, and the next request or session picks the new token up from `token.json`. A sign-in left unfinished blocks new tabs for 10 minutes; run `x-mcp auth` to sign in sooner.
+
+`~/.config/x-mcp/events.log` records refreshes, rejections and sign-ins (never token values), so a dead token can be traced to what killed it.
+
 ## CLI
 
 ```bash

@@ -513,6 +513,15 @@ async function main() {
       assert.doesNotMatch(stderrAll, /access-\d|refresh-\d|stale-a|bogus-a|revoked-b/);
       assert.doesNotMatch(stderrAll, /test-code/);
     });
+    const events = fs.readFileSync(path.join(cfg, 'x-mcp', 'events.log'), 'utf8');
+    check('events.log records refreshes and sign-ins', () => {
+      assert.match(events, / refresh\.ok /);
+      assert.match(events, / refresh\.failed .*status=400/);
+      assert.match(events, / signin\.ok /);
+      assert.match(events, / signin\.stray_callback/);
+    });
+    check('events.log never contains a token', () =>
+      assert.doesNotMatch(events, /access-\d|refresh-\d|stale-[ae]|bogus-[ae]|revoked-b|test-code|old-code/));
   } finally {
     fake.kill();
   }
