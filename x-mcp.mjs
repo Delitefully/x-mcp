@@ -14,7 +14,8 @@
  * Commands:
  *   auth [--scopes s1,s2] [--readonly] [--redirect URL] [--no-open]
  *   serve [--no-auto-login]    stdio proxy (default when no command given);
- *                              opens the X sign-in by itself when signed out
+ *                              opens the X sign-in by itself when signed out,
+ *                              one sign-in per machine (see cmdSigninOwner)
  *   http [--port 8790] [--path /mcp] [--host 127.0.0.1]
  *   tools [--json]             list tools from the live server
  *   call <tool> [json|@file]   one-shot tool call, prints the result
@@ -80,10 +81,27 @@ function envSeconds(name, dflt) {
 }
 
 // How long a sign-in waits for the browser callback, and how long `serve`
-// waits after an automatic sign-in attempt before it may start another one.
+// waits after an automatic sign-in ended unfinished before it may open
+// another browser tab. The cooldown is machine-wide (SIGNIN_RESULT_FILE), so
+// a stream of new sessions cannot become a stream of tabs.
 const LOGIN_TIMEOUT_MS = envSeconds('X_MCP_LOGIN_TIMEOUT', 300) * 1000;
-// X_MCP_AUTO_LOGIN_COOLDOWN is a test hook, deliberately undocumented.
-const AUTO_LOGIN_COOLDOWN_MS = envSeconds('X_MCP_AUTO_LOGIN_COOLDOWN', 60) * 1000;
+// X_MCP_AUTO_LOGIN_COOLDOWN and X_MCP_SIGNIN_WAIT are test hooks, deliberately undocumented.
+const AUTO_LOGIN_COOLDOWN_MS = envSeconds('X_MCP_AUTO_LOGIN_COOLDOWN', 600) * 1000;
+// How long a `serve` request waits for the sign-in before answering with an
+// error. Stays under Claude Code's 30 s MCP connect timeout: past it, the
+// client kills the server, and the session fails either way.
+const SIGNIN_WAIT_MS = envSeconds('X_MCP_SIGNIN_WAIT', 20) * 1000;
+
+// Exists while one process on this machine runs the browser sign-in; it holds
+// the callback port and outlives the session that started it (see
+// cmdSigninOwner). SIGNIN_RESULT_FILE records how the last sign-in ended.
+const SIGNIN_FILE = `${TOKEN_FILE}.signin`;
+const SIGNIN_RESULT_FILE = `${TOKEN_FILE}.signin-result`;
+
+// Refresh and sign-in outcomes, one line each, never token values. Always on:
+// without it a dead token cannot be traced back to what killed it.
+const EVENTS_FILE = path.join(CFG_DIR, 'events.log');
+const EVENTS_MAX_BYTES = 512 * 1024;
 
 const AUTH_CMD = `node ${path.basename(process.argv[1] || 'x-mcp.mjs')} auth`;
 
@@ -91,6 +109,25 @@ const VERBOSE = !!process.env.X_MCP_VERBOSE;
 const log = (...a) => {
   if (VERBOSE) process.stderr.write(`[x-mcp] ${a.join(' ')}\n`);
 };
+
+/**
+ * Append one event to EVENTS_FILE: time, pid, name, then key=value pairs.
+ * Callers pass only non-secret fields (statuses, OAuth error codes, ages).
+ */
+function logEvent(name, fields = {}) {
+  const extra = Object.entries(fields)
+    .filter(([, v]) => v !== undefined)
+    .map(([k, v]) => ` ${k}=${JSON.stringify(v)}`)
+    .join('');
+  log(name + extra);
+  try {
+    fs.mkdirSync(CFG_DIR, { recursive: true, mode: 0o700 });
+    try {
+      if (fs.statSync(EVENTS_FILE).size > EVENTS_MAX_BYTES) fs.renameSync(EVENTS_FILE, `${EVENTS_FILE}.1`);
+    } catch {}
+    fs.appendFileSync(EVENTS_FILE, `${new Date().toISOString()} pid=${process.pid} ${name}${extra}\n`, { mode: 0o600 });
+  } catch {}
+}
 
 // ---------------------------------------------------------------------------
 // small utils
@@ -256,14 +293,16 @@ async function refreshLocked(seen) {
   const cur = loadToken();
   // Another process refreshed (or someone signed in) while we waited.
   if (cur?.access_token && cur.access_token !== seen.access_token && isFresh(cur)) {
-    log('using the token another process refreshed');
+    logEvent('refresh.adopted');
     return cur.access_token;
   }
   if (!cur?.refresh_token) {
     throw new AuthRequired('access token expired and no refresh token — run `auth` again');
   }
 
-  log('refreshing access token');
+  // Age of the refresh token being spent, so a rejection can be placed in time.
+  const issued = Date.parse(cur.obtained_at || '');
+  const age_s = Number.isFinite(issued) ? Math.round((Date.now() - issued) / 1000) : undefined;
   let json;
   try {
     json = await postTokenForm({
@@ -272,10 +311,14 @@ async function refreshLocked(seen) {
       client_id: cur.client_id || CLIENT_ID,
     });
   } catch (e) {
+    logEvent('refresh.failed', {
+      status: e.status, error: e.oauth?.error, description: e.oauth?.error_description,
+      cause: e.status ? undefined : e.name, age_s,
+    });
     // An x-mcp that predates the lock may have rotated the token meanwhile.
     const again = loadToken();
     if (again?.refresh_token && again.refresh_token !== cur.refresh_token && isFresh(again)) {
-      log('refresh lost to a process outside the lock; using its token');
+      logEvent('refresh.adopted', { after: 'failure' });
       return again.access_token;
     }
     // X rejected the refresh token (revoked, rotated elsewhere, expired):
@@ -294,6 +337,7 @@ async function refreshLocked(seen) {
     obtained_at: new Date().toISOString(),
   };
   saveToken(next);
+  logEvent('refresh.ok', { age_s, rotated: !!json.refresh_token });
   return next.access_token;
 }
 
@@ -345,6 +389,7 @@ async function mcpPost(payload, { sessionId, protocolVersion = PROTOCOL_VERSION,
 
   if (res.status === 401 || res.status === 403) {
     await res.text().catch(() => '');
+    logEvent('mcp.rejected', { status: res.status, retry });
     if (retry) {
       // A rejected refresh here is signed out whatever the status was, so it
       // propagates untagged.
@@ -490,6 +535,7 @@ async function runLogin({
   scopes = SCOPES_FULL,
   open = true,
   timeoutMs = LOGIN_TIMEOUT_MS,
+  onListening = () => {},
 } = {}) {
   const u = new URL(redirect);
   if (!['localhost', '127.0.0.1', '::1'].includes(u.hostname)) {
@@ -526,14 +572,17 @@ async function runLogin({
       const finish = (status, body) => {
         res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', connection: 'close' }).end(body);
       };
+      // A callback for some other sign-in (an older tab, a forged request) is
+      // refused without ending this one: aborting here let one stale tab kill
+      // the sign-in the human was about to finish.
+      if (q.get('state') !== state) {
+        finish(400, '<h1>This sign-in link is out of date</h1><p>Use the newest X sign-in tab.</p>');
+        logEvent('signin.stray_callback');
+        return;
+      }
       if (q.get('error')) {
         finish(400, `<h1>${q.get('error')}</h1><p>${q.get('error_description') || ''}</p>`);
         settle(new Error(`${q.get('error')}: ${q.get('error_description') || ''}`));
-        return;
-      }
-      if (q.get('state') !== state) {
-        finish(400, '<h1>state mismatch</h1>');
-        settle(new Error('state mismatch — possible CSRF, aborted'));
         return;
       }
       const c = q.get('code');
@@ -564,6 +613,7 @@ async function runLogin({
         `\nSign in to X to authorize x-mcp.\n\n  ${authUrl}\n\n` +
           `Waiting for the callback on ${redirect} …\n`,
       );
+      onListening(authUrl.toString());
       if (open) openBrowser(authUrl.toString());
     });
     timer = setTimeout(() => {
@@ -618,54 +668,178 @@ async function cmdAuth(argv) {
 
 const autoLoginOff = () => /^(0|false|off|no)$/i.test(process.env.X_MCP_AUTO_LOGIN || '');
 
+const readJson = (file) => {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+};
+
+/** The sign-in a live process on this machine is running now, or null. */
+function activeSignin() {
+  const s = readJson(SIGNIN_FILE);
+  if (!s || !pidAlive(s.pid)) return null;
+  // Its login times out by itself; past that (plus slack) the record is stale.
+  if (!(Date.now() - s.startedAt < LOGIN_TIMEOUT_MS + 60_000)) return null;
+  return s;
+}
+
+/** A token another process saved since `before` was read. */
+const tokenChanged = (before, tok) =>
+  !!tok?.access_token &&
+  (tok.access_token !== before?.access_token || tok.refresh_token !== before?.refresh_token);
+
 /**
- * Single-flight browser sign-in. Every caller that arrives while one is
- * running awaits that same attempt (one browser window, one callback server).
- * After an attempt ends, for AUTO_LOGIN_COOLDOWN_MS no new one starts: callers
- * get an AuthRequired that says to run `auth`, so a sign-in that keeps
- * failing cannot become a loop of browser windows.
+ * Take SIGNIN_FILE for this process. False when another live process holds
+ * it; a record left by a dead or timed-out process is replaced.
+ */
+function takeSigninFile(record) {
+  fs.mkdirSync(CFG_DIR, { recursive: true, mode: 0o700 });
+  for (let i = 0; i < 2; i++) {
+    try {
+      fs.writeFileSync(SIGNIN_FILE, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+    let raw = null;
+    let age = 0;
+    try {
+      raw = fs.readFileSync(SIGNIN_FILE, 'utf8');
+      age = Date.now() - fs.statSync(SIGNIN_FILE).mtimeMs;
+    } catch { continue; }
+    let holder = null;
+    try { holder = JSON.parse(raw); } catch {}
+    // An unparsable record is one being written right now, unless it is old.
+    if ((!holder && age < 5_000) || activeSignin()) return false;
+    try {
+      if (fs.readFileSync(SIGNIN_FILE, 'utf8') === raw) fs.unlinkSync(SIGNIN_FILE);
+    } catch {}
+  }
+  return false;
+}
+
+/**
+ * `__signin`: the one browser sign-in on this machine. `serve` starts it as a
+ * detached process, so the callback listener outlives the MCP session that
+ * asked for it: Claude Code stops waiting for a server after 30 s and kills
+ * it, and a listener inside that server died with it, leaving a tab that
+ * could never complete. Exits quietly when another process already owns the
+ * sign-in. The outcome goes to SIGNIN_RESULT_FILE for every `serve` to read.
+ */
+async function cmdSigninOwner(argv) {
+  const opts = parseFlags(argv);
+  const startedAt = Date.now();
+  const record = { pid: process.pid, startedAt };
+  if (!takeSigninFile(record)) return;
+  let authUrl = null;
+  logEvent('signin.start');
+  try {
+    await runLogin({
+      redirect: opts.redirect || DEFAULT_REDIRECT,
+      scopes: opts.scopes ? String(opts.scopes).split(',').filter(Boolean) : SCOPES_FULL,
+      onListening: (url) => {
+        authUrl = url;
+        writeFilePrivate(SIGNIN_FILE, JSON.stringify({ ...record, authUrl }));
+      },
+    });
+    writeFilePrivate(SIGNIN_RESULT_FILE, JSON.stringify({ ok: true, startedAt, endedAt: Date.now(), authUrl }));
+    logEvent('signin.ok', { took_s: Math.round((Date.now() - startedAt) / 1000) });
+  } catch (e) {
+    writeFilePrivate(SIGNIN_RESULT_FILE, JSON.stringify({ ok: false, startedAt, endedAt: Date.now(), authUrl, error: e.message }));
+    logEvent('signin.failed', { error: e.message });
+  } finally {
+    try {
+      if (readJson(SIGNIN_FILE)?.pid === process.pid) fs.unlinkSync(SIGNIN_FILE);
+    } catch {}
+  }
+}
+
+/** Start the machine-wide sign-in in a detached process (see cmdSigninOwner). */
+function spawnSigninOwner(tok) {
+  // Same callback and scopes as the session being replaced.
+  const scopes = tok?.scope ? String(tok.scope).split(/\s+/).filter(Boolean) : SCOPES_FULL;
+  const p = spawn(process.execPath, [
+    process.argv[1], '__signin',
+    '--redirect', tok?.redirect_uri || DEFAULT_REDIRECT,
+    '--scopes', scopes.join(','),
+  ], { detached: true, stdio: 'ignore' });
+  p.on('error', (e) => logEvent('signin.spawn_failed', { error: e.message }));
+  p.unref();
+}
+
+/**
+ * Browser sign-in for `serve`, shared by every x-mcp process on the machine.
+ * Starts the sign-in unless another process already runs one, then waits up
+ * to SIGNIN_WAIT_MS for a new token. The sign-in keeps running after that
+ * wait (and after this process exits); any later request or session picks the
+ * token up from token.json. Single-flight within this process too. After a
+ * sign-in ends unfinished, none starts again for AUTO_LOGIN_COOLDOWN_MS,
+ * machine-wide: callers get an AuthRequired that says to run `auth`.
  */
 function makeAutoLogin() {
   let inFlight = null;
-  let lastEndedAt = -Infinity;
-
   return function signIn(cause) {
-    if (inFlight) return inFlight;
-    const since = Date.now() - lastEndedAt;
-    if (since < AUTO_LOGIN_COOLDOWN_MS) {
-      const wait = Math.ceil((AUTO_LOGIN_COOLDOWN_MS - since) / 1000);
-      return Promise.reject(new AuthRequired(
-        `${cause.message}; an automatic sign-in just ran and did not fix it — ` +
-          `run \`${AUTH_CMD}\` in a terminal (next automatic try in ${wait} s)`,
-      ));
-    }
+    if (!inFlight) inFlight = awaitSignIn(cause).finally(() => { inFlight = null; });
+    return inFlight;
+  };
+}
 
-    const tok = loadToken();
+async function awaitSignIn(cause) {
+  const before = loadToken();
+  const since = Date.now();
+  const running = activeSignin();
+  if (running) {
+    logEvent('signin.join', { owner: running.pid, cause: cause.message });
+  } else {
+    const last = readJson(SIGNIN_RESULT_FILE);
+    const ago = last ? since - last.endedAt : Infinity;
+    if (last && !last.ok && ago < AUTO_LOGIN_COOLDOWN_MS) {
+      const wait = Math.ceil((AUTO_LOGIN_COOLDOWN_MS - ago) / 1000);
+      logEvent('signin.cooldown', { cause: cause.message, wait_s: wait });
+      throw new AuthRequired(
+        `${cause.message}; an automatic sign-in just ran and did not complete (${last.error}) — ` +
+          `run \`${AUTH_CMD}\` in a terminal (next automatic try in ${wait} s)`,
+      );
+    }
     process.stderr.write(
       `\nx-mcp: signed out (${cause.message}).\n` +
         `Opening the X sign-in in your browser; set X_MCP_AUTO_LOGIN=0 to turn this off.\n`,
     );
-    inFlight = runLogin({
-      // Same callback and scopes as the session being replaced.
-      redirect: tok?.redirect_uri || DEFAULT_REDIRECT,
-      scopes: tok?.scope ? String(tok.scope).split(/\s+/).filter(Boolean) : SCOPES_FULL,
-    })
-      .then(() => {
-        process.stderr.write('x-mcp: signed in, retrying.\n');
-      })
-      .catch((e) => {
-        process.stderr.write(`x-mcp: sign-in did not complete: ${e.message}\n`);
-        throw new AuthRequired(
-          `signed out and the automatic sign-in did not complete (${e.message}) — ` +
-            `run \`${AUTH_CMD}\` in a terminal, then retry`,
-        );
-      })
-      .finally(() => {
-        inFlight = null;
-        lastEndedAt = Date.now();
-      });
-    return inFlight;
-  };
+    logEvent('signin.spawn', { cause: cause.message });
+    spawnSigninOwner(before);
+  }
+
+  let shown = false;
+  for (;;) {
+    // Read in the reverse of the owner's write order (token, result, then the
+    // record is removed), so a sign-in that finished between two polls still
+    // shows its URL here.
+    const cur = readJson(SIGNIN_FILE);
+    const res = readJson(SIGNIN_RESULT_FILE);
+    const ended = res && res.endedAt >= since ? res : null;
+    const url = cur?.authUrl || ended?.authUrl;
+    if (url && !shown) {
+      shown = true;
+      process.stderr.write(`\nSign in to X to authorize x-mcp.\n\n  ${url}\n\n`);
+    }
+    if (tokenChanged(before, loadToken())) {
+      process.stderr.write('x-mcp: signed in, retrying.\n');
+      return;
+    }
+    if (ended && !ended.ok) {
+      process.stderr.write(`x-mcp: sign-in did not complete: ${ended.error}\n`);
+      throw new AuthRequired(
+        `signed out and the automatic sign-in did not complete (${ended.error}) — ` +
+          `run \`${AUTH_CMD}\` in a terminal, then retry`,
+      );
+    }
+    if (Date.now() - since >= SIGNIN_WAIT_MS) {
+      throw new AuthRequired(
+        `signed out (${cause.message}); the X sign-in is open in your browser — ` +
+          `authorize it there and retry (x-mcp picks up the new token by itself); ` +
+          `it stays open for ${fmtDuration(LOGIN_TIMEOUT_MS)}`,
+      );
+    }
+    await sleep(100);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -994,6 +1168,8 @@ async function main() {
       return cmdServe(rest);
     case 'auth':
       return cmdAuth(rest);
+    case '__signin': // internal: started by `serve`, see cmdSigninOwner
+      return cmdSigninOwner(rest);
     case 'http':
       return cmdHttp(rest);
     case 'tools':
