@@ -136,7 +136,7 @@ function logEvent(name, fields = {}) {
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
 const sha256b64url = (s) => b64url(crypto.createHash('sha256').update(s).digest());
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const fmtDuration =(ms) => (ms >= 60_000 && ms % 60_000 === 0 ? `${ms / 60_000} min` : `${ms / 1000} s`);
+const fmtDuration = (ms) => (ms >= 60_000 && ms % 60_000 === 0 ? `${ms / 60_000} min` : `${ms / 1000} s`);
 
 class AuthRequired extends Error {
   constructor(msg) {
@@ -700,11 +700,15 @@ function takeSigninFile(record) {
       if (e.code !== 'EEXIST') throw e;
     }
     let raw = null;
-    try { raw = fs.readFileSync(SIGNIN_FILE, 'utf8'); } catch { continue; }
+    let age = 0;
+    try {
+      raw = fs.readFileSync(SIGNIN_FILE, 'utf8');
+      age = Date.now() - fs.statSync(SIGNIN_FILE).mtimeMs;
+    } catch { continue; }
     let holder = null;
     try { holder = JSON.parse(raw); } catch {}
-    // An unparsable record is one being written right now.
-    if (!holder || activeSignin()) return false;
+    // An unparsable record is one being written right now, unless it is old.
+    if ((!holder && age < 5_000) || activeSignin()) return false;
     try {
       if (fs.readFileSync(SIGNIN_FILE, 'utf8') === raw) fs.unlinkSync(SIGNIN_FILE);
     } catch {}
@@ -830,8 +834,8 @@ async function awaitSignIn(cause) {
     if (Date.now() - since >= SIGNIN_WAIT_MS) {
       throw new AuthRequired(
         `signed out (${cause.message}); the X sign-in is open in your browser — ` +
-          `authorize it there and retry (x-mcp picks up the new token by itself), ` +
-          `or run \`${AUTH_CMD}\` in a terminal`,
+          `authorize it there and retry (x-mcp picks up the new token by itself); ` +
+          `it stays open for ${fmtDuration(LOGIN_TIMEOUT_MS)}`,
       );
     }
     await sleep(100);
