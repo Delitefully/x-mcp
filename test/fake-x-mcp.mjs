@@ -12,6 +12,11 @@
  *         waiting (or holdMaxMs passes), so two clients race deterministically
  *       revokeOnReuse  a spent refresh token revokes the whole token family,
  *         as OAuth servers with reuse detection do
+ *       grantPerClient  keep one live grant per client id, as X documents: a
+ *         sign-in with a client id revokes the tokens that id held before and
+ *         leaves other client ids alone
+ *       replyDelayMs  with grantPerClient, send a refresh's reply this late: X
+ *         has already rotated the token, the client does not know it yet
  *
  * Usage: node test/fake-x-mcp.mjs [--port 9911]
  */
@@ -29,8 +34,18 @@ const state = {
   calls: [],
   spent: new Set(), // refresh tokens already exchanged
   reused: 0, // refresh requests that presented a spent token
-  cfg: { holdRefreshUntil: 0, holdMaxMs: 0, revokeOnReuse: false },
+  cfg: { holdRefreshUntil: 0, holdMaxMs: 0, revokeOnReuse: false, grantPerClient: false, replyDelayMs: 0 },
+  codes: new Map(), // grantPerClient: authorization code -> client id
+  grants: new Map(), // grantPerClient: client id -> its one live { access, refresh }
+  minted: 100,
 };
+
+/** grantPerClient: a new pair for this client id, replacing the one it had. */
+function mintGrant(clientId) {
+  const n = ++state.minted;
+  state.grants.set(clientId, { access: `access-${n}`, refresh: `refresh-${n}` });
+  return state.grants.get(clientId);
+}
 
 // Refresh requests parked at the barrier; each entry releases one request.
 const waiting = [];
@@ -80,7 +95,12 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/i/oauth2/authorize') {
     state.authorizes += 1;
     const back = new URL(url.searchParams.get('redirect_uri'));
-    back.searchParams.set('code', 'test-code');
+    let code = 'test-code';
+    if (state.cfg.grantPerClient) {
+      code = `test-code-${++state.minted}`;
+      state.codes.set(code, url.searchParams.get('client_id'));
+    }
+    back.searchParams.set('code', code);
     back.searchParams.set('state', url.searchParams.get('state') || '');
     res.writeHead(302, { location: back.toString() }).end();
     return;
@@ -90,6 +110,24 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/2/oauth2/token') {
     const form = new URLSearchParams(body);
     const grant = form.get('grant_type');
+    if (state.cfg.grantPerClient) {
+      const clientId = form.get('client_id');
+      const ok = grant === 'refresh_token'
+        ? state.grants.get(clientId)?.refresh === form.get('refresh_token')
+        : state.codes.get(form.get('code')) === clientId;
+      if (!ok) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ error: 'invalid_request', error_description: 'Value passed for the token was invalid.' }));
+        return;
+      }
+      state.codes.delete(form.get('code'));
+      const pair = mintGrant(clientId);
+      if (grant === 'refresh_token') await new Promise((r) => setTimeout(r, state.cfg.replyDelayMs));
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        token_type: 'bearer', access_token: pair.access, refresh_token: pair.refresh, expires_in: 7200,
+      }));
+      return;
+    }
     if (grant === 'refresh_token') {
       await holdRefresh();
       const presented = form.get('refresh_token');
@@ -152,7 +190,8 @@ const server = http.createServer(async (req, res) => {
       .end(JSON.stringify({ title: 'Forbidden', status: 403 }));
     return;
   }
-  if (auth !== `Bearer ${state.access}`) {
+  const live = state.cfg.grantPerClient ? [...state.grants.values()].map((g) => g.access) : [state.access];
+  if (!live.some((access) => auth === `Bearer ${access}`)) {
     res.writeHead(401, {
       'content-type': 'application/problem+json',
       'www-authenticate': 'Bearer resource_metadata="https://api.x.com/.well-known/oauth-protected-resource"',
