@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import http from 'node:http';
 import assert from 'node:assert';
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
@@ -42,6 +43,7 @@ const env = {
   X_MCP_BROWSER: path.join(HERE, 'fake-browser.mjs'),
   X_MCP_VERBOSE: '1',
 };
+delete env.X_OAUTH_CLIENT_ID;
 delete env.X_MCP_AUTO_LOGIN;
 delete env.X_MCP_LOGIN_TIMEOUT;
 delete env.X_MCP_AUTO_LOGIN_COOLDOWN;
@@ -70,6 +72,8 @@ const isPortOpen = (port) =>
     s.connect(port, '127.0.0.1');
   });
 
+/** authUrl of sign-ins a check left running on purpose; cancelled at the end. */
+const openSignins = new Set();
 let browserLogs = 0;
 /** Fresh file the fake browser appends one line to per launch. */
 const browserLog = () => path.join(cfg, `browser-${++browserLogs}.log`);
@@ -419,6 +423,129 @@ async function main() {
     const port4e = await isPortOpen(CALLBACK_PORT);
     check('give-up: callback port released', () => assert.equal(port4e, false));
 
+    // ---- 4f. a live sign-in is not taken for a stale one -------------------
+    // What the logs showed: a Mac waking up took the sign-in still running for
+    // a dead one by its age, deleted its record and failed on its port.
+    console.log('\none sign-in at a time');
+    const signinFile = `${tokenFile}.signin`;
+    const eventsNow = () => fs.readFileSync(path.join(cfg, 'x-mcp', 'events.log'), 'utf8');
+    const deadTokenG = () => {
+      fs.rmSync(`${tokenFile}.signin-result`, { force: true });
+      fs.writeFileSync(tokenFile, JSON.stringify({
+        access_token: 'stale-g', refresh_token: 'bogus-g', expires_at: Date.now() - 1000, client_id: 'test-client',
+        scope: 'users.read bookmark.read offline.access',
+      }));
+    };
+    const ageSigninFile = () => {
+      const old = new Date(Date.now() - 8 * 3600_000);
+      fs.utimesSync(signinFile, old, old);
+    };
+    deadTokenG();
+    log = browserLog();
+    const awayEnv = { FAKE_BROWSER_LOG: log, FAKE_BROWSER_MODE: 'ignore', X_MCP_SIGNIN_WAIT: '1' };
+    await driveProxy([initMsg(84)], { extraEnv: awayEnv });
+    // Hours later by the clock (the Mac slept), same sign-in process.
+    const rec = JSON.parse(fs.readFileSync(signinFile, 'utf8'));
+    openSignins.add(rec.authUrl);
+    fs.writeFileSync(signinFile, JSON.stringify({ ...rec, startedAt: Date.now() - 8 * 3600_000 }));
+    ageSigninFile();
+    const evBefore = eventsNow().length;
+    await driveProxy([initMsg(85)], { extraEnv: awayEnv });
+    check('old but live sign-in: joined, no second tab', () => {
+      assert.equal(launches(log), 1);
+      assert.doesNotMatch(eventsNow().slice(evBefore), /signin\.(failed|spawn|start)/);
+      assert.equal(JSON.parse(fs.readFileSync(signinFile, 'utf8')).pid, rec.pid);
+    });
+
+    /** One raw request to the callback port; resolves to its status, or the error code. */
+    const rawRequest = (method, reqPath, headers = {}) => new Promise((resolve) => {
+      const q = http.request({ host: '127.0.0.1', port: CALLBACK_PORT, method, path: reqPath, headers }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      q.on('error', (e) => resolve(e.code));
+      q.end();
+    });
+    const ownerAlive = () => { try { process.kill(rec.pid, 0); return true; } catch { return false; } };
+
+    // A request that is no valid URL must not take the sign-in down.
+    const malformed = await rawRequest('GET', '//');
+    await sleep(200);
+    check('malformed request: answered 400, the sign-in goes on', () => {
+      assert.equal(malformed, 400);
+      assert.ok(ownerAlive());
+    });
+
+    // A web page can reach the port too, but not without these headers.
+    const fromPages = [
+      await rawRequest('POST', '/cancel', { origin: 'https://example.com' }),
+      await rawRequest('POST', '/cancel', { origin: 'null' }),
+      await rawRequest('POST', '/cancel', { 'sec-fetch-site': 'cross-site' }),
+      await rawRequest('POST', '/cancel', { host: `example.com:${CALLBACK_PORT}` }),
+    ];
+    await sleep(200);
+    check('POST /cancel from a web page: refused, the sign-in goes on', () => {
+      assert.deepEqual(fromPages, [403, 403, 403, 403]);
+      assert.ok(ownerAlive());
+    });
+
+    // Another program that needs the callback port asks for it, the way the
+    // editor with the X plugin does: POST /cancel, then it retries the port
+    // for half a second.
+    const idleConn = net.connect(CALLBACK_PORT, '127.0.0.1'); // browsers keep one open
+    await new Promise((res) => idleConn.once('connect', res).on('error', res));
+    const cancel = await fetch(`http://127.0.0.1:${CALLBACK_PORT}/cancel`, { method: 'POST' }).catch((e) => e);
+    const cancelBody = await cancel.text?.();
+    let freed = false;
+    for (let i = 0; i < 10 && !freed; i++) {
+      freed = !(await isPortOpen(CALLBACK_PORT));
+      if (!freed) await sleep(50);
+    }
+    check('POST /cancel: answers `cancelled` and frees the port', () => {
+      assert.equal(cancel.status, 200);
+      assert.equal(cancelBody, 'cancelled');
+      assert.ok(freed);
+    });
+    for (let i = 0; i < 20 && fs.existsSync(signinFile); i++) await sleep(50);
+    for (let i = 0; i < 40 && ownerAlive(); i++) await sleep(50);
+    check('POST /cancel: its process exits, idle connections or not', () => assert.equal(ownerAlive(), false));
+    idleConn.destroy();
+    check('POST /cancel: the sign-in ends and says why', () => {
+      assert.equal(fs.existsSync(signinFile), false);
+      assert.match(eventsNow(), /signin\.failed error="another program asked for the callback port"/);
+    });
+
+    // A stalled machine: the owner's port takes the connection but nobody
+    // answers in time. That is a live sign-in, not a stale one.
+    deadTokenG();
+    const silent = net.createServer(() => {});
+    const silentPort = await freePort();
+    await new Promise((r) => silent.listen(silentPort, '127.0.0.1', r));
+    const stalledUrl = new URL(rec.authUrl);
+    stalledUrl.searchParams.set('redirect_uri', `http://127.0.0.1:${silentPort}/callback`);
+    fs.writeFileSync(signinFile, JSON.stringify({ pid: process.pid, startedAt: Date.now(), authUrl: stalledUrl.toString() }));
+    ageSigninFile();
+    log = browserLog();
+    await driveProxy([initMsg(87)], { extraEnv: { FAKE_BROWSER_LOG: log, X_MCP_SIGNIN_WAIT: '1' } });
+    await sleep(3000); // a second sign-in process would do its own asking first
+    check('sign-in that does not answer in time: kept, no second tab', () => {
+      assert.equal(launches(log), 0);
+      assert.equal(JSON.parse(fs.readFileSync(signinFile, 'utf8')).pid, process.pid);
+    });
+    silent.close();
+
+    // After a crash or reboot the recorded pid can belong to another program.
+    deadTokenG();
+    fs.writeFileSync(signinFile, JSON.stringify({ ...rec, pid: process.pid }));
+    ageSigninFile();
+    log = browserLog();
+    const r4g = await driveProxy([initMsg(86)], { extraEnv: { FAKE_BROWSER_LOG: log } });
+    check('a leftover record whose pid is another program does not block', () => {
+      assert.equal(r4g.responses.get(86).result?.serverInfo?.name, 'fake-x-mcp', JSON.stringify(r4g.responses.get(86).error));
+      assert.equal(launches(log), 1);
+    });
+    fs.rmSync(signinFile, { force: true });
+
     // ---- 5. HTTP transport -----------------------------------------------
     console.log('\nHTTP transport');
     const live = await fakeState();
@@ -506,11 +633,147 @@ async function main() {
     check('stale lock: recovered without waiting it out', () => assert.ok(ms6 < 5000, `took ${ms6} ms`));
     check('stale lock: lock file removed after refresh', () => assert.equal(fs.existsSync(lockFile), false));
 
+    // ---- 6a2. a session killed mid-refresh leaves a trace ----------------
+    // X has rotated the token, nobody saved the new one: the next refresh is
+    // rejected, and only a line written before the request says why.
+    console.log('\nsession killed mid-refresh');
+    await fakeConfig({ holdRefreshUntil: 2, holdMaxMs: 1500 });
+    live6 = await fakeState();
+    expiredLive();
+    const eventsFile = path.join(cfg, 'x-mcp', 'events.log');
+    const killed = startProxy({ X_MCP_AUTO_LOGIN: '0' });
+    killed.send({ jsonrpc: '2.0', id: 74, method: 'tools/list' });
+    for (let i = 0; i < 50 && !fs.existsSync(lockFile); i++) await sleep(20);
+    await sleep(300); // the request is at the endpoint, held there
+    killed.child.kill('SIGKILL');
+    await sleep(1700); // past the hold: the endpoint rotates the token
+    const mine = fs.readFileSync(eventsFile, 'utf8').split('\n').filter((l) => l.includes(`pid=${killed.child.pid} `));
+    check('killed mid-refresh: events.log shows a refresh that never ended', () => {
+      assert.equal(mine.length, 1, mine.join('\n'));
+      assert.match(mine[0], / refresh\.start/);
+    });
+    await fakeConfig({ holdRefreshUntil: 0 });
+
+    // ---- 6b. another client signs in with the X plugin's public client id --
+    // X keeps one live grant per (app, user): a sign-in from a second client
+    // with the same app revokes the first client's tokens. It is the one
+    // trigger X documents for a sign-out, and x-mcp cannot prevent it.
+    console.log('\none live grant per X app');
+    await fakeConfig({ grantPerClient: true });
+    const SHARED_ID = 'NGdZYmo4VVp2T1BnRG55NlExOGQ6MTpjaQ';
+    const readToken = () => JSON.parse(fs.readFileSync(tokenFile, 'utf8'));
+    const expireToken = () =>
+      fs.writeFileSync(tokenFile, JSON.stringify({ ...readToken(), expires_at: Date.now() - 1000 }));
+    const otherClientSignsIn = async (clientId) => {
+      const q = new URLSearchParams({ client_id: clientId, redirect_uri: 'http://127.0.0.1:1/cb' });
+      const r = await fetch(`http://127.0.0.1:${FAKE_PORT}/i/oauth2/authorize?${q}`, { redirect: 'manual' });
+      const code = new URL(r.headers.get('location')).searchParams.get('code');
+      const t = await fetch(`http://127.0.0.1:${FAKE_PORT}/2/oauth2/token`, {
+        method: 'POST',
+        body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id: clientId }).toString(),
+      });
+      assert.equal(t.status, 200);
+    };
+    const signInAfresh = async (id) => {
+      fs.writeFileSync(tokenFile, JSON.stringify({
+        access_token: 'stale-f',
+        refresh_token: 'bogus-f',
+        expires_at: Date.now() - 1000,
+        client_id: SHARED_ID,
+        scope: 'users.read bookmark.read offline.access',
+      }));
+      await driveProxy([{ jsonrpc: '2.0', id, method: 'tools/list' }]);
+    };
+    await signInAfresh(90);
+    await otherClientSignsIn(SHARED_ID);
+    const r6s = await driveProxy([{ jsonrpc: '2.0', id: 91, method: 'tools/list' }], raceOpts);
+    check('another client signing in with the same app signs x-mcp out', () => {
+      assert.equal(r6s.responses.get(91).error?.code, -32001);
+      assert.match(r6s.stderr, /mcp\.rejected status=401/);
+      assert.match(r6s.stderr, /refresh\.failed status=400/);
+    });
+
+    // ---- 6c. a sign-in that lands while a session refreshes the old token --
+    // The refresh's reply, saved last, must not replace the new sign-in.
+    console.log('\nsign-in during a refresh');
+    await signInAfresh(94);
+    expireToken();
+    await fakeConfig({ replyDelayMs: 1500 });
+    const refreshing = driveProxy([{ jsonrpc: '2.0', id: 95, method: 'tools/list' }],
+      { extraEnv: { X_MCP_AUTO_LOGIN: '0' } }).catch((e) => e);
+    for (let i = 0; i < 100 && !fs.existsSync(lockFile); i++) await sleep(20);
+    check('sign-in during a refresh: the refresh is in flight', () => assert.ok(fs.existsSync(lockFile)));
+    await sleep(200); // X has rotated the old token; its reply is on the way
+    const evAuth = eventsNow().length;
+    const authRun = await new Promise((resolve) => {
+      const p = spawn(process.execPath, [path.join(ROOT, 'x-mcp.mjs'), 'auth', '--readonly'],
+        { env, stdio: ['ignore', 'ignore', 'pipe'] });
+      let err = '';
+      p.stderr.on('data', (d) => { err += d; });
+      p.on('exit', (status) => { allProxyStderr.push(err); resolve({ status, err }); });
+    });
+    await refreshing;
+    check('a sign-in through `auth` is in events.log too', () =>
+      assert.match(eventsNow().slice(evAuth), / signin\.ok via="auth"/));
+    check('sign-in during a refresh: the new sign-in is kept', () => {
+      assert.equal(authRun.status, 0, authRun.err);
+      assert.match(readToken().scope, /mute\.read/); // only the new sign-in asked for it
+    });
+
+    // ---- 6d. a session told to exit mid-refresh saves the new token first --
+    // Claude Code ends a session's server with SIGINT at any moment. X has
+    // already rotated the token by then: exiting at once loses the sign-in.
+    console.log('\nsession told to exit mid-refresh');
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      await fakeConfig({ replyDelayMs: 0 });
+      await signInAfresh(96);
+      expireToken();
+      await fakeConfig({ replyDelayMs: 800 });
+      const leaving = startProxy({ X_MCP_AUTO_LOGIN: '0' });
+      const exited = new Promise((r) => leaving.child.on('exit', r));
+      leaving.send({ jsonrpc: '2.0', id: 97, method: 'tools/list' });
+      for (let i = 0; i < 100 && !fs.existsSync(lockFile); i++) await sleep(20);
+      await sleep(200);
+      const tLeave = Date.now();
+      leaving.child.kill(signal);
+      await exited;
+      const leftAfter = Date.now() - tLeave;
+      await sleep(900);
+      const r6d = await driveProxy([{ jsonrpc: '2.0', id: 98, method: 'tools/list' }], raceOpts);
+      check(`${signal} mid-refresh: the next session is still signed in`, () =>
+        assert.equal(r6d.responses.get(98).result?.tools?.length, 2, JSON.stringify(r6d.responses.get(98).error)));
+      check(`${signal} mid-refresh: exits once the token is saved`, () =>
+        assert.ok(leftAfter < 2500, `took ${leftAfter} ms`));
+    }
+    const idle = startProxy({ X_MCP_AUTO_LOGIN: '0' });
+    await sleep(400);
+    const tIdle = Date.now();
+    const idleExit = new Promise((r) => idle.child.on('exit', r));
+    idle.child.kill('SIGINT');
+    await idleExit;
+    check('SIGINT with no refresh running exits at once', () => assert.ok(Date.now() - tIdle < 500));
+    // Another session holds the refresh lock: this one has nothing to save.
+    await fakeConfig({ replyDelayMs: 0 });
+    expireToken();
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now() }));
+    const waiter = startProxy({ X_MCP_AUTO_LOGIN: '0' });
+    waiter.send({ jsonrpc: '2.0', id: 99, method: 'tools/list' });
+    await sleep(600);
+    const tWait = Date.now();
+    const waitExit = new Promise((r) => waiter.child.on('exit', r));
+    waiter.child.kill('SIGINT');
+    await Promise.race([waitExit, sleep(2000)]);
+    const waited = Date.now() - tWait;
+    fs.rmSync(lockFile, { force: true });
+    await waitExit;
+    check('SIGINT while another session refreshes exits at once', () => assert.ok(waited < 500, `took ${waited} ms`));
+    await fakeConfig({ grantPerClient: false, replyDelayMs: 0 });
+
     // ---- 7. nothing secret on stderr --------------------------------------
     console.log('\nno tokens logged');
     const stderrAll = allProxyStderr.join('\n');
     check('proxy stderr never contains a token', () => {
-      assert.doesNotMatch(stderrAll, /access-\d|refresh-\d|stale-a|bogus-a|revoked-b/);
+      assert.doesNotMatch(stderrAll, /access-\d|refresh-\d|stale-[afg]|bogus-[afg]|revoked-b/);
       assert.doesNotMatch(stderrAll, /test-code/);
     });
     const events = fs.readFileSync(path.join(cfg, 'x-mcp', 'events.log'), 'utf8');
@@ -521,8 +784,16 @@ async function main() {
       assert.match(events, / signin\.stray_callback/);
     });
     check('events.log never contains a token', () =>
-      assert.doesNotMatch(events, /access-\d|refresh-\d|stale-[ae]|bogus-[ae]|revoked-b|test-code|old-code/));
+      assert.doesNotMatch(events, /access-\d|refresh-\d|stale-[aefg]|bogus-[aefg]|revoked-b|test-code|old-code/));
   } finally {
+    // A sign-in left open by a failed check would wait out its timeout: cancel it
+    // the way a click on "Cancel" does. One that already ended refuses.
+    try { openSignins.add(JSON.parse(fs.readFileSync(path.join(cfg, 'x-mcp', 'token.json.signin'), 'utf8')).authUrl); } catch {}
+    for (const authUrl of openSignins) {
+      if (!authUrl) continue;
+      const q = new URL(authUrl).searchParams;
+      await fetch(`${q.get('redirect_uri')}?error=access_denied&state=${q.get('state')}`).catch(() => {});
+    }
     fake.kill();
   }
 

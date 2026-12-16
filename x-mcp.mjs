@@ -39,7 +39,9 @@ const MCP_URL = process.env.X_MCP_URL || 'https://api.x.com/mcp';
 const AUTHZ_ENDPOINT = process.env.X_OAUTH_AUTHORIZE_URL || 'https://x.com/i/oauth2/authorize';
 const TOKEN_ENDPOINT = process.env.X_OAUTH_TOKEN_URL || 'https://api.x.com/2/oauth2/token';
 
-// Public PKCE client shipped with the X plugin. Override with your own X app
+// Public PKCE client shipped with the X plugin. X keeps one live grant per
+// (app, user), so any other client that signs in with this id revokes x-mcp's
+// tokens (see REPORT.md). Override with your own X app
 // (then also override --redirect to one of that app's registered callbacks).
 const CLIENT_ID = process.env.X_OAUTH_CLIENT_ID || 'NGdZYmo4VVp2T1BnRG55NlExOGQ6MTpjaQ';
 const DEFAULT_REDIRECT = process.env.X_OAUTH_REDIRECT_URI || 'http://localhost:8787/callback';
@@ -97,6 +99,8 @@ const SIGNIN_WAIT_MS = envSeconds('X_MCP_SIGNIN_WAIT', 20) * 1000;
 // cmdSigninOwner). SIGNIN_RESULT_FILE records how the last sign-in ended.
 const SIGNIN_FILE = `${TOKEN_FILE}.signin`;
 const SIGNIN_RESULT_FILE = `${TOKEN_FILE}.signin-result`;
+// The callback listener answers this path with its pid (see activeSignin).
+const SIGNIN_OWNER_PATH = '/x-mcp-signin';
 
 // Refresh and sign-in outcomes, one line each, never token values. Always on:
 // without it a dead token cannot be traced back to what killed it.
@@ -176,6 +180,8 @@ function clearToken() {
 }
 
 let refreshInFlight = null;
+// Set once this process holds the lock and is refreshing, not just waiting.
+let refreshRunning = false;
 
 async function postTokenForm(params) {
   const res = await fetch(TOKEN_ENDPOINT, {
@@ -282,8 +288,10 @@ async function accessToken({ force = false } = {}) {
   }
 
   if (!refreshInFlight) {
-    refreshInFlight = withTokenLock(() => refreshLocked(tok))
-      .finally(() => { refreshInFlight = null; });
+    refreshInFlight = withTokenLock(() => {
+      refreshRunning = true;
+      return refreshLocked(tok);
+    }).finally(() => { refreshInFlight = null; refreshRunning = false; });
   }
   return refreshInFlight;
 }
@@ -303,6 +311,9 @@ async function refreshLocked(seen) {
   // Age of the refresh token being spent, so a rejection can be placed in time.
   const issued = Date.parse(cur.obtained_at || '');
   const age_s = Number.isFinite(issued) ? Math.round((Date.now() - issued) / 1000) : undefined;
+  // Written first: a process killed before the reply is saved loses the rotated
+  // token, and a start with no outcome is the only trace of that.
+  logEvent('refresh.start', { age_s });
   let json;
   try {
     json = await postTokenForm({
@@ -510,6 +521,9 @@ class Remote {
 // auth: authorization code + PKCE on a loopback redirect
 // ---------------------------------------------------------------------------
 
+/** Where the callback listener for a loopback redirect URL binds. */
+const listenHost = (u) => (u.hostname === 'localhost' ? '127.0.0.1' : u.hostname);
+
 function openBrowser(url) {
   // X_MCP_BROWSER: a program to run with the URL instead of the default browser.
   const cmd =
@@ -536,6 +550,7 @@ async function runLogin({
   open = true,
   timeoutMs = LOGIN_TIMEOUT_MS,
   onListening = () => {},
+  onCode = () => {},
 } = {}) {
   const u = new URL(redirect);
   if (!['localhost', '127.0.0.1', '::1'].includes(u.hostname)) {
@@ -563,7 +578,32 @@ async function runLogin({
     let timer;
     let settled = false;
     const server = http.createServer((req, res) => {
-      const got = new URL(req.url, `http://${u.host}`);
+      let got;
+      try {
+        got = new URL(req.url, `http://${u.host}`);
+      } catch { // e.g. a request for `//`
+        res.writeHead(400, { connection: 'close' }).end('bad request');
+        return;
+      }
+      if (got.pathname === SIGNIN_OWNER_PATH) { // asked by activeSignin
+        res.writeHead(200, { 'content-type': 'text/plain', connection: 'close' }).end(String(process.pid));
+        return;
+      }
+      // Another program that needs this port for its own sign-in (the editor
+      // with the X plugin does) asks for it like this. A web page must not: a
+      // browser adds an Origin to a page's POST, and a page that points its own
+      // host name here still sends that name as Host.
+      if (req.method === 'POST' && got.pathname === '/cancel') {
+        const loopback = ['localhost', '127.0.0.1', '[::1]'].some((h) => req.headers.host === `${h}:${port}`);
+        if (req.headers.origin || req.headers['sec-fetch-site'] || !loopback) {
+          res.writeHead(403, { connection: 'close' }).end('refused');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': 9, connection: 'close' }).end('cancelled');
+        settle(new Error('another program asked for the callback port'));
+        setTimeout(() => server.closeAllConnections?.(), 100); // after the reply is out
+        return;
+      }
       if (got.pathname !== callbackPath) {
         res.writeHead(404).end('not found');
         return;
@@ -591,6 +631,7 @@ async function runLogin({
         settle(new Error('no authorization code in callback'));
         return;
       }
+      onCode();
       finish(200, '<h1>x-mcp: authorized</h1><p>You can close this tab.</p>');
       settle(null, c);
     });
@@ -608,7 +649,7 @@ async function runLogin({
         ? new Error(`port ${port} for ${redirect} is in use (another x-mcp sign-in running?)`)
         : e);
     });
-    server.listen(port, u.hostname === 'localhost' ? '127.0.0.1' : u.hostname, () => {
+    server.listen(port, listenHost(u), () => {
       process.stderr.write(
         `\nSign in to X to authorize x-mcp.\n\n  ${authUrl}\n\n` +
           `Waiting for the callback on ${redirect} …\n`,
@@ -631,18 +672,21 @@ async function runLogin({
     code_verifier: verifier,
   });
 
-  saveToken({
+  // Under the refresh lock: a refresh of the old token that is still running
+  // would otherwise save its reply over this sign-in.
+  await withTokenLock(() => saveToken({
     ...json,
     client_id: CLIENT_ID,
     redirect_uri: redirect,
     scope: json.scope || scopes.join(' '),
     expires_at: json.expires_in ? Date.now() + json.expires_in * 1000 : null,
     obtained_at: new Date().toISOString(),
-  });
+  }));
 }
 
 async function cmdAuth(argv) {
   const opts = parseFlags(argv);
+  const startedAt = Date.now();
   await runLogin({
     redirect: opts.redirect || DEFAULT_REDIRECT,
     scopes: opts.scopes
@@ -650,6 +694,8 @@ async function cmdAuth(argv) {
       : opts.readonly ? SCOPES_READONLY : SCOPES_FULL,
     open: !opts['no-open'],
   });
+  // Compared with X's own approval time after a sign-out (REPORT.md).
+  logEvent('signin.ok', { via: 'auth', took_s: Math.round((Date.now() - startedAt) / 1000) });
 
   process.stderr.write('Signed in. Verifying against the MCP endpoint …\n');
   const remote = new Remote();
@@ -672,13 +718,33 @@ const readJson = (file) => {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 };
 
-/** The sign-in a live process on this machine is running now, or null. */
-function activeSignin() {
+/**
+ * The sign-in a live process on this machine is running now, or null. Its age
+ * says nothing (the computer may sleep meanwhile), and after a crash its pid
+ * can belong to another program, so ask the listener. Only a refused
+ * connection, or a reply that is not its pid, means it is gone. A timeout or a
+ * broken reply does not: a machine that stalls answers late, and calling that
+ * gone would delete a live sign-in's record. The owner
+ * writes the record just before it starts and just after it stops listening; a
+ * record that new is taken at its word.
+ */
+async function activeSignin() {
   const s = readJson(SIGNIN_FILE);
   if (!s || !pidAlive(s.pid)) return null;
-  // Its login times out by itself; past that (plus slack) the record is stale.
-  if (!(Date.now() - s.startedAt < LOGIN_TIMEOUT_MS + 60_000)) return null;
-  return s;
+  let url;
+  try {
+    if (Date.now() - fs.statSync(SIGNIN_FILE).mtimeMs < TOKEN_TIMEOUT_MS + 5_000) return s;
+    const u = new URL(new URL(s.authUrl).searchParams.get('redirect_uri'));
+    url = `http://${listenHost(u)}:${u.port || 80}${SIGNIN_OWNER_PATH}`;
+  } catch {
+    return null; // removed meanwhile, or its owner never got to listen
+  }
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(2_000) });
+    return (await res.text()) === String(s.pid) ? s : null;
+  } catch (e) {
+    return e.cause?.code === 'ECONNREFUSED' ? null : s;
+  }
 }
 
 /** A token another process saved since `before` was read. */
@@ -688,9 +754,9 @@ const tokenChanged = (before, tok) =>
 
 /**
  * Take SIGNIN_FILE for this process. False when another live process holds
- * it; a record left by a dead or timed-out process is replaced.
+ * it; a record left by a dead process is replaced.
  */
-function takeSigninFile(record) {
+async function takeSigninFile(record) {
   fs.mkdirSync(CFG_DIR, { recursive: true, mode: 0o700 });
   for (let i = 0; i < 2; i++) {
     try {
@@ -708,7 +774,7 @@ function takeSigninFile(record) {
     let holder = null;
     try { holder = JSON.parse(raw); } catch {}
     // An unparsable record is one being written right now, unless it is old.
-    if ((!holder && age < 5_000) || activeSignin()) return false;
+    if ((!holder && age < 5_000) || (await activeSignin())) return false;
     try {
       if (fs.readFileSync(SIGNIN_FILE, 'utf8') === raw) fs.unlinkSync(SIGNIN_FILE);
     } catch {}
@@ -728,7 +794,7 @@ async function cmdSigninOwner(argv) {
   const opts = parseFlags(argv);
   const startedAt = Date.now();
   const record = { pid: process.pid, startedAt };
-  if (!takeSigninFile(record)) return;
+  if (!(await takeSigninFile(record))) return;
   let authUrl = null;
   logEvent('signin.start');
   try {
@@ -739,6 +805,8 @@ async function cmdSigninOwner(argv) {
         authUrl = url;
         writeFilePrivate(SIGNIN_FILE, JSON.stringify({ ...record, authUrl }));
       },
+      // The listener stops here, the token is saved a moment later.
+      onCode: () => writeFilePrivate(SIGNIN_FILE, JSON.stringify({ ...record, authUrl })),
     });
     writeFilePrivate(SIGNIN_RESULT_FILE, JSON.stringify({ ok: true, startedAt, endedAt: Date.now(), authUrl }));
     logEvent('signin.ok', { took_s: Math.round((Date.now() - startedAt) / 1000) });
@@ -785,7 +853,7 @@ function makeAutoLogin() {
 async function awaitSignIn(cause) {
   const before = loadToken();
   const since = Date.now();
-  const running = activeSignin();
+  const running = await activeSignin();
   if (running) {
     logEvent('signin.join', { owner: running.pid, cause: cause.message });
   } else {
@@ -942,6 +1010,14 @@ async function cmdServe(argv = []) {
   rl.on('close', () => {
     chain.finally(() => process.exit(0));
   });
+
+  // The client ends a session with a signal, maybe in the middle of a refresh.
+  // X has rotated the token by then: save the new one before leaving.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => {
+      Promise.resolve(refreshRunning && refreshInFlight).catch(() => {}).finally(() => process.exit(0));
+    });
+  }
 
   process.stderr.write(`x-mcp → ${MCP_URL}\n`);
 }
